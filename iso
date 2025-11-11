@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+"""
+iso - Isolated worktree manager for running commands in clean git worktrees.
+"""
+
+import argparse
+import os
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Optional, List
+
+
+class WorktreeManager:
+    def __init__(self):
+        self.repo_root = self._get_repo_root()
+        self.repo_name = os.path.basename(self.repo_root)
+
+    def _get_repo_root(self) -> str:
+        """Get the root directory of the current git repository."""
+        try:
+            result = subprocess.run(
+                ["git", "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                check=True
+            )
+            return result.stdout.strip()
+        except subprocess.CalledProcessError:
+            self.error("Not inside a git repository")
+
+    def _get_default_branch(self) -> str:
+        """Determine the default branch of the repository."""
+        # Try origin/HEAD first
+        try:
+            result = subprocess.run(
+                ["git", "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
+                capture_output=True,
+                text=True,
+                check=True,
+                cwd=self.repo_root
+            )
+            branch = result.stdout.strip()
+            if branch.startswith("origin/"):
+                return branch[7:]  # Remove "origin/" prefix
+        except subprocess.CalledProcessError:
+            pass
+
+        # Try remote show origin
+        try:
+            result = subprocess.run(
+                ["git", "remote", "show", "origin"],
+                capture_output=True,
+                text=True,
+                check=True,
+                cwd=self.repo_root
+            )
+            for line in result.stdout.split("\n"):
+                if "HEAD branch:" in line:
+                    return line.split("HEAD branch:")[-1].strip()
+        except subprocess.CalledProcessError:
+            pass
+
+        # Last resort
+        return "main"
+
+    def _check_if_in_worktree(self) -> bool:
+        """Check if we're currently in a worktree (not the main checkout)."""
+        repo = os.path.basename(self.repo_root)
+        return '-wt-' in repo
+
+    def _get_commit_for_branch(self, branch: str) -> str:
+        """Get the commit SHA for a branch."""
+        # Try origin/<branch> first
+        try:
+            result = subprocess.run(
+                ["git", "rev-parse", f"origin/{branch}"],
+                capture_output=True,
+                text=True,
+                check=True,
+                cwd=self.repo_root
+            )
+            return result.stdout.strip()
+        except subprocess.CalledProcessError:
+            pass
+
+        # Fall back to local branch
+        try:
+            result = subprocess.run(
+                ["git", "rev-parse", branch],
+                capture_output=True,
+                text=True,
+                check=True,
+                cwd=self.repo_root
+            )
+            return result.stdout.strip()
+        except subprocess.CalledProcessError:
+            self.error(f"Could not resolve branch '{branch}'")
+
+    def error(self, message: str) -> None:
+        """Print error message and exit."""
+        print(f"error: {message}", file=sys.stderr)
+        sys.exit(1)
+
+    def get_worktrees(self) -> List[dict]:
+        """Get list of all worktrees with their details."""
+        try:
+            result = subprocess.run(
+                ["git", "worktree", "list", "--porcelain"],
+                capture_output=True,
+                text=True,
+                check=True,
+                cwd=self.repo_root
+            )
+        except subprocess.CalledProcessError as e:
+            self.error(f"Failed to list worktrees: {e}")
+
+        worktrees = []
+        current = {}
+
+        for line in result.stdout.split("\n"):
+            if not line.strip():
+                if current:
+                    worktrees.append(current)
+                    current = {}
+                continue
+
+            if line.startswith("worktree "):
+                current["path"] = line[9:]
+            elif line.startswith("HEAD "):
+                current["commit"] = line[5:][:8]  # Short SHA
+            elif line.startswith("branch "):
+                current["branch"] = line[7:].replace("refs/heads/", "")
+            elif line.startswith("detached"):
+                current["detached"] = True
+
+        if current:
+            worktrees.append(current)
+
+        return worktrees
+
+    def list_worktrees(self) -> None:
+        """List all worktrees with their details."""
+        worktrees = self.get_worktrees()
+
+        if not worktrees:
+            print("No worktrees found.", file=sys.stderr)
+            return
+
+        main_path = os.path.realpath(self.repo_root)
+
+        print("Worktrees:", file=sys.stderr)
+        for wt in worktrees:
+            wt_path = os.path.realpath(wt["path"])
+            is_main = wt_path == main_path
+            marker = " (main)" if is_main else ""
+
+            branch = wt.get("branch", "")
+            if not branch and wt.get("detached"):
+                branch = f"detached@{wt.get('commit', '?')}"
+
+            print(f"  {wt['path']}{marker}", file=sys.stderr)
+            print(f"    Branch: {branch}", file=sys.stderr)
+            print(f"    Commit: {wt.get('commit', '?')}", file=sys.stderr)
+
+    def _sanitize_branch_name(self, name: str) -> str:
+        """Sanitize branch name for use in directory names and git branch names."""
+        # Replace slashes and other problematic characters with dashes
+        sanitized = name.replace("/", "-").replace("\\", "-")
+        # Replace other special characters
+        sanitized = sanitized.replace(" ", "-").replace(":", "-").replace("*", "-")
+        # Remove any leading/trailing dashes or dots
+        sanitized = sanitized.strip(".-")
+        return sanitized
+
+    def create_worktree(
+        self,
+        branch_name: Optional[str] = None,
+        base_dir: Optional[str] = None,
+        command: Optional[List[str]] = None,
+        start_shell: bool = False
+    ) -> int:
+        """Create a new worktree and optionally run a command in it."""
+        # Check if already in a worktree
+        if self._check_if_in_worktree():
+            print("Warning: You are already in a worktree!", file=sys.stderr)
+            print("Creating a worktree from within another worktree may cause confusion.", file=sys.stderr)
+            try:
+                response = input("Continue anyway? [y/N] ").strip().lower()
+                if response not in ["y", "yes"]:
+                    print("Aborted.", file=sys.stderr)
+                    return 1
+            except (KeyboardInterrupt, EOFError):
+                print("\nAborted.", file=sys.stderr)
+                return 1
+
+        # Determine default branch and commit
+        default_branch = self._get_default_branch()
+        commit = self._get_commit_for_branch(default_branch)
+
+        # Determine where to create worktree
+        if base_dir:
+            base_path = Path(base_dir).resolve()
+        else:
+            base_path = Path(self.repo_root).parent
+
+        # Sanitize and determine branch name
+        if branch_name:
+            sanitized_branch = self._sanitize_branch_name(branch_name)
+            new_branch_name = sanitized_branch
+            wt_dir_name = f"{self.repo_name}-wt-{sanitized_branch}"
+        else:
+            timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            new_branch_name = None  # No branch, use detached
+            wt_dir_name = f"{self.repo_name}-wt-{timestamp}"
+
+        wt_path = base_path / wt_dir_name
+
+        # Create the worktree
+        try:
+            if new_branch_name:
+                # Create worktree with a new branch
+                print(f"Creating new branch '{new_branch_name}' from {default_branch}", file=sys.stderr)
+                subprocess.run(
+                    ["git", "worktree", "add", "-b", new_branch_name, str(wt_path), commit],
+                    check=True,
+                    cwd=self.repo_root
+                )
+            else:
+                # Create detached worktree
+                subprocess.run(
+                    ["git", "worktree", "add", "--detach", str(wt_path), commit],
+                    check=True,
+                    cwd=self.repo_root
+                )
+        except subprocess.CalledProcessError as e:
+            self.error(f"Failed to create worktree: {e}")
+
+        # Run command if provided
+        exit_code = 0
+        if command:
+            print(f"Running command in worktree: {wt_path}", file=sys.stderr)
+
+            # Run the command using shell to properly handle arguments and quoted strings
+            shell_command = " ".join(command)
+            try:
+                result = subprocess.run(shell_command, cwd=str(wt_path), shell=True)
+                exit_code = result.returncode
+            except KeyboardInterrupt:
+                print("\nCommand interrupted.", file=sys.stderr)
+                exit_code = 130
+
+            # Start interactive shell after command if requested
+            if start_shell:
+                print(f"\nCommand completed with exit code {exit_code}", file=sys.stderr)
+                print("Starting interactive shell in worktree...", file=sys.stderr)
+                shell = os.environ.get("SHELL", "/bin/bash")
+                subprocess.run([shell], cwd=str(wt_path))
+        else:
+            # No command provided, just start shell
+            print(f"Worktree created at: {wt_path}", file=sys.stderr)
+            print("Starting an interactive shell.\n", file=sys.stderr)
+            shell = os.environ.get("SHELL", "/bin/bash")
+            subprocess.run([shell], cwd=str(wt_path))
+
+        # Print path to stdout for potential capture by isoc wrapper
+        print(str(wt_path))
+        return exit_code
+
+    def switch_worktree(self, target: Optional[str] = None) -> None:
+        """Switch to a worktree by listing them and optionally selecting one."""
+        worktrees = self.get_worktrees()
+
+        if len(worktrees) == 0:
+            print("No worktrees found.", file=sys.stderr)
+            sys.exit(1)
+
+        target_path = None
+
+        # If target provided, find matching worktree
+        if target:
+            for wt in worktrees:
+                if target in wt["path"] or wt.get("branch", "") == target:
+                    target_path = wt["path"]
+                    break
+            if not target_path:
+                self.error(f"No worktree found matching '{target}'")
+        else:
+            # List and let user choose
+            print("Available worktrees:", file=sys.stderr)
+            for i, wt in enumerate(worktrees, 1):
+                branch = wt.get("branch", "detached")
+                print(f"  {i}. {wt['path']} ({branch})", file=sys.stderr)
+
+            try:
+                choice = input("\nSelect worktree number (or press Enter to cancel): ").strip()
+                if not choice:
+                    print("Cancelled.", file=sys.stderr)
+                    sys.exit(1)
+
+                idx = int(choice) - 1
+                if 0 <= idx < len(worktrees):
+                    target_path = worktrees[idx]["path"]
+                else:
+                    self.error("Invalid selection")
+            except (ValueError, KeyboardInterrupt, EOFError):
+                print("\nCancelled.", file=sys.stderr)
+                sys.exit(1)
+
+        # Start shell in target worktree
+        print(f"Switching to worktree: {target_path}\n", file=sys.stderr)
+        shell = os.environ.get("SHELL", "/bin/bash")
+        subprocess.run([shell], cwd=target_path)
+
+    def goto_main(self) -> None:
+        """Return to the main repo checkout (not a worktree)."""
+        if not self._check_if_in_worktree():
+            self.error("Not in a worktree")
+        
+        wt_repo = os.path.basename(self.repo_root)
+        wt_base_path = os.path.dirname(self.repo_root)
+        main_repo = wt_repo[:wt_repo.index('-wt-')]
+        main_path = os.path.join(wt_base_path, main_repo)
+
+        print(f"Opening shell in main repo: {main_path}\n", file=sys.stderr)
+        shell = os.environ.get("SHELL", "/bin/bash")
+        subprocess.run([shell], cwd=main_path)
+
+    def cleanup_worktrees(self, assume_yes: bool = False) -> None:
+        """Remove all non-main worktrees."""
+        worktrees = self.get_worktrees()
+        main_path = os.path.realpath(self.repo_root)
+
+        to_delete = [
+            wt for wt in worktrees
+            if os.path.realpath(wt["path"]) != main_path
+        ]
+
+        if not to_delete:
+            print("No secondary worktrees found.", file=sys.stderr)
+            return
+
+        print("The following worktrees will be removed:", file=sys.stderr)
+        for wt in to_delete:
+            branch = wt.get("branch", "detached")
+            print(f"  - {wt['path']} ({branch})", file=sys.stderr)
+
+        if not assume_yes:
+            try:
+                response = input("\nProceed? [y/N] ").strip().lower()
+                if response not in ["y", "yes"]:
+                    print("Aborted.", file=sys.stderr)
+                    return
+            except (KeyboardInterrupt, EOFError):
+                print("\nAborted.", file=sys.stderr)
+                return
+
+        for wt in to_delete:
+            print(f"Removing: {wt['path']}", file=sys.stderr)
+            try:
+                subprocess.run(
+                    ["git", "worktree", "remove", "--force", wt["path"]],
+                    check=True,
+                    cwd=self.repo_root
+                )
+            except subprocess.CalledProcessError:
+                print(f"git worktree remove failed for {wt['path']}; attempting rm -rf", file=sys.stderr)
+                subprocess.run(["rm", "-rf", wt["path"]])
+
+        print("Cleanup complete.", file=sys.stderr)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Isolated worktree manager for running commands in clean git worktrees.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  iso run claude                       # Run claude in clean worktree, stay in shell after
+  iso run -b fix-123 claude            # Use custom name
+  iso run --no-shell make test         # Run tests without staying in shell after
+  iso run -b my-feature claude         # Run claude, can relaunch and resume session
+  iso list                             # List all worktrees
+  iso switch                           # Interactive worktree selection (opens shell)
+  iso switch fix-123                   # Switch to specific worktree (opens shell)
+  iso main                             # Open shell in main repo checkout
+  iso cleanup                          # Clean up all worktrees
+        """
+    )
+
+    subparsers = parser.add_subparsers(dest="command", help="Command to run")
+
+    # Run command
+    run_parser = subparsers.add_parser("run", help="Run a command in a new worktree")
+    run_parser.add_argument("-b", "--branch", help="Custom name for worktree directory")
+    run_parser.add_argument("--base-dir", help="Directory where worktree will be created")
+    run_parser.add_argument("--no-shell", action="store_true", help="Don't start shell after command (shell is default)")
+    run_parser.add_argument("cmd", nargs="*", help="Command to run in worktree")
+
+    # List command
+    subparsers.add_parser("list", help="List all worktrees")
+
+    # Switch command
+    switch_parser = subparsers.add_parser("switch", help="Switch to a worktree")
+    switch_parser.add_argument("target", nargs="?", help="Worktree name or path to switch to")
+
+    # Main command
+    subparsers.add_parser("main", help="Open shell in main repo checkout")
+
+    # Cleanup command
+    cleanup_parser = subparsers.add_parser("cleanup", help="Remove all non-main worktrees")
+    cleanup_parser.add_argument("--yes", "-y", action="store_true", help="Skip confirmation")
+
+    args = parser.parse_args()
+
+    if not args.command:
+        parser.print_help()
+        sys.exit(1)
+
+    manager = WorktreeManager()
+
+    if args.command == "run":
+        exit_code = manager.create_worktree(
+            branch_name=args.branch,
+            base_dir=args.base_dir,
+            command=args.cmd if args.cmd else None,
+            start_shell=not args.no_shell
+        )
+        sys.exit(exit_code)
+
+    elif args.command == "list":
+        manager.list_worktrees()
+
+    elif args.command == "switch":
+        manager.switch_worktree(args.target)
+
+    elif args.command == "main":
+        manager.goto_main()
+
+    elif args.command == "cleanup":
+        manager.cleanup_worktrees(assume_yes=args.yes)
+
+
+if __name__ == "__main__":
+    main()
